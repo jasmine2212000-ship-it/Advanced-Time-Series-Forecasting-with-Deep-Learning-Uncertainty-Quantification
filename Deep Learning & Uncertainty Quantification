@@ -1,0 +1,209 @@
+# ============================================================
+# 0. IMPORT REQUIRED LIBRARIES
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import tensorflow as tf
+
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+from tensorflow.keras.callbacks import EarlyStopping
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+
+from statsmodels.datasets import macrodata
+from statsmodels.tsa.stattools import adfuller
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+np.random.seed(42)
+tf.random.set_seed(42)
+
+# ============================================================
+# 1. LOAD & PREPROCESS MULTIVARIATE TIME SERIES DATA
+# ============================================================
+
+# Load real-world dataset (statsmodels)
+data = macrodata.load_pandas().data
+
+# Create proper quarterly time index
+data["date"] = pd.period_range(start="1959Q1", periods=len(data), freq="Q")
+data.set_index("date", inplace=True)
+
+# Select multivariate features and target
+features = ["realgdp", "unemp", "infl"]
+target = "realcons"
+
+df = data[features + [target]].dropna()
+
+print("Dataset Shape:", df.shape)
+df.head()
+
+# ============================================================
+# 2. STATIONARITY CHECK (ADF TEST)
+# ============================================================
+
+def adf_test(series, name):
+    result = adfuller(series)
+    print(f"ADF Test for {name}")
+    print("ADF Statistic:", result[0])
+    print("p-value:", result[1])
+    print("-" * 40)
+
+adf_test(df[target], "Real Consumption")
+
+# ============================================================
+# 3. TRAIN-TEST SPLIT & SCALING
+# ============================================================
+
+train_size = int(len(df) * 0.8)
+train_df = df.iloc[:train_size]
+test_df = df.iloc[train_size:]
+
+scaler = StandardScaler()
+train_scaled = scaler.fit_transform(train_df)
+test_scaled = scaler.transform(test_df)
+
+# ============================================================
+# 4. SEQUENCE CREATION FOR MULTI-STEP FORECASTING
+# ============================================================
+
+INPUT_STEPS = 12   # lookback window
+OUTPUT_STEPS = 3   # multi-step forecast
+
+def create_sequences(data, input_steps, output_steps):
+    X, y = [], []
+    for i in range(len(data) - input_steps - output_steps):
+        X.append(data[i:i+input_steps, :-1])
+        y.append(data[i+input_steps:i+input_steps+output_steps, -1])
+    return np.array(X), np.array(y)
+
+X_train, y_train = create_sequences(train_scaled, INPUT_STEPS, OUTPUT_STEPS)
+X_test, y_test = create_sequences(test_scaled, INPUT_STEPS, OUTPUT_STEPS)
+
+print("X_train shape:", X_train.shape)
+print("y_train shape:", y_train.shape)
+
+# ============================================================
+# 5. SEQ2SEQ LSTM MODEL WITH MONTE CARLO DROPOUT
+# ============================================================
+
+model = Sequential([
+    LSTM(64, return_sequences=True, input_shape=(X_train.shape[1], X_train.shape[2])),
+    Dropout(0.3),
+    LSTM(32),
+    Dropout(0.3),
+    Dense(OUTPUT_STEPS)
+])
+
+model.compile(
+    optimizer="adam",
+    loss="mse"
+)
+
+model.summary()
+
+# ============================================================
+# 6. MODEL TRAINING
+# ============================================================
+
+early_stop = EarlyStopping(
+    monitor="val_loss",
+    patience=10,
+    restore_best_weights=True
+)
+
+history = model.fit(
+    X_train,
+    y_train,
+    epochs=100,
+    batch_size=32,
+    validation_split=0.2,
+    callbacks=[early_stop],
+    verbose=1
+)
+
+# ============================================================
+# 7. MONTE CARLO DROPOUT FOR UNCERTAINTY QUANTIFICATION
+# ============================================================
+
+def mc_dropout_forecast(model, X, n_samples=200):
+    predictions = []
+    for i in range(n_samples):
+        preds = model(X, training=True).numpy()
+        predictions.append(preds)
+    return np.array(predictions)
+
+mc_predictions = mc_dropout_forecast(model, X_test)
+
+# Mean forecast
+mean_forecast = mc_predictions.mean(axis=0)
+
+# Prediction intervals
+lower_80 = np.percentile(mc_predictions, 10, axis=0)
+upper_80 = np.percentile(mc_predictions, 90, axis=0)
+
+lower_95 = np.percentile(mc_predictions, 2.5, axis=0)
+upper_95 = np.percentile(mc_predictions, 97.5, axis=0)
+
+# ============================================================
+# 8. DEEP LEARNING MODEL EVALUATION
+# ============================================================
+
+rmse_lstm = np.sqrt(mean_squared_error(y_test.flatten(), mean_forecast.flatten()))
+mae_lstm = mean_absolute_error(y_test.flatten(), mean_forecast.flatten())
+
+coverage_95 = np.mean(
+    (y_test.flatten() >= lower_95.flatten()) &
+    (y_test.flatten() <= upper_95.flatten())
+)
+
+interval_width_95 = np.mean(upper_95 - lower_95)
+
+print("LSTM + MC Dropout Results")
+print("RMSE:", rmse_lstm)
+print("MAE:", mae_lstm)
+print("95% Coverage:", coverage_95)
+print("95% Interval Width:", interval_width_95)
+
+# ============================================================
+# 9. BENCHMARK MODEL: SARIMA
+# ============================================================
+
+sarima_model = SARIMAX(
+    train_df[target],
+    order=(1,1,1),
+    seasonal_order=(1,1,1,4)
+)
+
+sarima_fit = sarima_model.fit(disp=False)
+
+sarima_forecast = sarima_fit.forecast(steps=len(test_df))
+
+rmse_sarima = np.sqrt(
+    mean_squared_error(test_df[target].iloc[1:], sarima_forecast.iloc[:-1])
+)
+
+mae_sarima = mean_absolute_error(
+    test_df[target].iloc[1:], sarima_forecast.iloc[:-1]
+)
+
+print("\nSARIMA Results")
+print("RMSE:", rmse_sarima)
+print("MAE:", mae_sarima)
+
+# ============================================================
+# 10. FINAL COMPARISON TABLE (REQUIRED OUTPUT)
+# ============================================================
+
+results = pd.DataFrame({
+    "Model": ["SARIMA", "LSTM + MC Dropout"],
+    "RMSE": [rmse_sarima, rmse_lstm],
+    "MAE": [mae_sarima, mae_lstm],
+    "95% Coverage": ["N/A", coverage_95],
+    "Interval Width": ["N/A", interval_width_95]
+})
+
+results
